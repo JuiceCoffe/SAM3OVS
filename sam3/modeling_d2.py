@@ -35,7 +35,6 @@ from sam3.model.data_misc import FindStage, interpolate
 # from maft.utils.text_templetes import VILD_PROMPT
 VILD_PROMPT = ["{}"]
 
-
 @META_ARCH_REGISTRY.register()
 class SAM3Wrapper(nn.Module):
     def __init__(self, cfg):
@@ -44,6 +43,10 @@ class SAM3Wrapper(nn.Module):
         self.register_buffer("pixel_mean", torch.Tensor(cfg.MODEL.PIXEL_MEAN).view(-1, 1, 1), False)
         self.register_buffer("pixel_std", torch.Tensor(cfg.MODEL.PIXEL_STD).view(-1, 1, 1), False) 
         
+        self.predict_mode = cfg.MODEL.SAM3.PREDICT_MODE
+        self.streaming_semseg = cfg.MODEL.SAM3.STREAMING_SEMSEG
+        self.cycle_infer_gt_classes_only = cfg.MODEL.SAM3.CYCLE_INFER_GT_CLASSES_ONLY
+        self._printed_mask_shape = False
 
         # -------------------------------------------------------
         # 2. 实例化 SAM3 Model
@@ -243,87 +246,170 @@ class SAM3Wrapper(nn.Module):
         # others
         geometric_prompt = self.detector._get_dummy_prompt()
         
+        if self.predict_mode == "Cycle": 
 
-        gt_classes = get_gt_labels_from_sem_seg(batched_inputs[0]["sem_seg"].to(self.device))
-        gt_names_idx = []
-        cur_idx = 0
-        for i,num_t in enumerate(num_templates): 
-            if i in gt_classes:
-                gt_names_idx += list(range(cur_idx, cur_idx + num_t))
-            cur_idx += num_t
+            gt_classes = get_gt_labels_from_sem_seg(batched_inputs[0]["sem_seg"].to(self.device))
+            gt_names_idx = []
+            cur_idx = 0
+            for i,num_t in enumerate(num_templates): 
+                if i in gt_classes:
+                    gt_names_idx += list(range(cur_idx, cur_idx + num_t))
+                cur_idx += num_t
+            infer_names_idx = set(gt_names_idx) if self.cycle_infer_gt_classes_only else None
 
+            names_masks = []
+            inferred_mask_batch_size = None
+            final_seg_logits = None
+            streaming_results = None
+            if self.streaming_semseg:
+                streaming_results = [
+                    {
+                        "best_score": torch.full(
+                            (batched_inputs[i]["height"], batched_inputs[i]["width"]),
+                            -float("inf"),
+                            device=self.device,
+                        ),
+                        "best_class": torch.zeros(
+                            (batched_inputs[i]["height"], batched_inputs[i]["width"]),
+                            dtype=torch.long,
+                            device=self.device,
+                        ),
+                    }
+                    for i in range(len(batched_inputs))
+                ]
+            name_to_class = []
+            for class_idx, num_t in enumerate(num_templates):
+                name_to_class.extend([class_idx] * num_t)
+            for i in range(len(self.language_features)):
 
-        names_masks = []
-        for i in range(len(self.language_features)):
+                if infer_names_idx is not None and i not in infer_names_idx:
+                    if not self.streaming_semseg:
+                        names_masks.append(None)
+                    continue
 
-            # if i not in gt_names_idx:
-            #     names_masks.append(torch.zeros((1, img_h, img_w), device=self.device))
-            #     continue
+                backbone_out={
+                    "img_batch_all_stages": img_feat,
+                    "vision_pos_enc": backbone_out_vision["vision_pos_enc"],
+                    "backbone_fpn": backbone_fpn,
+                    "language_features": self.language_features[i,:,:].unsqueeze(1),
+                    "language_mask": self.language_mask[i,:],
+                }
+                outputs = self.detector.forward_grounding(
+                    backbone_out = backbone_out,
+                    find_input=self.find_stage,
+                    geometric_prompt= geometric_prompt,
+                    find_target=None,
+                )
 
-            backbone_out={
-                "img_batch_all_stages": img_feat,
-                "vision_pos_enc": backbone_out_vision["vision_pos_enc"],
-                "backbone_fpn": backbone_fpn,
-                "language_features": self.language_features[i,:,:].unsqueeze(1),
-                "language_mask": self.language_mask[i,:],
-            }
-            outputs = self.detector.forward_grounding(
-                backbone_out = backbone_out,
-                find_input=self.find_stage,
-                geometric_prompt= geometric_prompt,
-                find_target=None,
-            )
+                out_bbox = outputs["pred_boxes"]
 
-            out_bbox = outputs["pred_boxes"]
+                out_masks = outputs["pred_masks"]
+                if not self._printed_mask_shape:
+                    print(
+                        "[SAM3Wrapper] before upsample:",
+                        "pred_masks", tuple(out_masks.shape),
+                        "semantic_seg", tuple(outputs["semantic_seg"].shape),
+                        "input_image", (img_h, img_w),
+                        flush=True,
+                    )
+                    self._printed_mask_shape = True
+                if out_masks.dim() == 5 and out_masks.size(1) == 1:
+                    out_masks = out_masks.squeeze(1)
+                if out_masks.dim() != 4:
+                    raise ValueError(f"Expected pred_masks with shape [B, N, H, W], got {tuple(out_masks.shape)}")
+                if self.streaming_semseg:
+                    out_masks = out_masks.sigmoid()
+                else:
+                    out_masks = interpolate(
+                        out_masks,
+                        (img_h, img_w),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).sigmoid()
 
+                presence_score = outputs["presence_logit_dec"].sigmoid().unsqueeze(1)
 
-            out_masks = outputs["pred_masks"]
-            out_masks = interpolate(
-                out_masks,
-                (img_h, img_w),
-                mode="bilinear",
-                align_corners=False,
-            ).sigmoid()
+                out_logits = outputs["pred_logits"] 
+                out_probs = out_logits.sigmoid() # B, N, 1
+                out_probs = (out_probs * presence_score).squeeze(-1) # 实例的概率
 
+                out_semseg = outputs["semantic_seg"]
+                if self.streaming_semseg:
+                    out_semseg = out_semseg.sigmoid()
+                else:
+                    out_semseg = F.interpolate(
+                        out_semseg,
+                        size=(img_h, img_w),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).sigmoid()
 
-            presence_score = outputs["presence_logit_dec"].sigmoid().unsqueeze(1)
+                # print("out_masks shape:", out_masks.shape, "out_probs shape:", out_probs.shape, "out_semseg shape:", out_semseg.shape, "presence_score shape:", presence_score.shape)
+                # out_masks shape: torch.Size([1, 200, 1008, 1008]) out_probs shape: torch.Size([1, 200]) out_semseg shape: torch.Size([1, 1, 1008, 1008]) presence_score shape: torch.Size([1, 1, 1])
+                instance_masks = torch.mul(out_masks,out_probs.unsqueeze(-1).unsqueeze(-1)) # 每个实例的mask乘以对应的概率得分
+                semantic_masks = torch.mul(out_semseg , presence_score.unsqueeze(-1))
+                cls_mask = torch.max(
+                    torch.max(instance_masks, dim=1).values,
+                    torch.max(semantic_masks, dim=1).values,
 
-            out_logits = outputs["pred_logits"] 
-            out_probs = out_logits.sigmoid() # B, N, 1
-            out_probs = (out_probs * presence_score).squeeze(-1) # 实例的概率
-
-
-            out_semseg = outputs["semantic_seg"]
-            out_semseg = F.interpolate(
-                out_semseg,
-                size=(img_h, img_w),
-                mode="bilinear",
-                align_corners=False,
-            ).sigmoid()
-
-            # print("out_masks shape:", out_masks.shape, "out_probs shape:", out_probs.shape, "out_semseg shape:", out_semseg.shape, "presence_score shape:", presence_score.shape)
-            # out_masks shape: torch.Size([1, 200, 1008, 1008]) out_probs shape: torch.Size([1, 200]) out_semseg shape: torch.Size([1, 1, 1008, 1008]) presence_score shape: torch.Size([1, 1, 1])
-            instance_masks = torch.mul(out_masks,out_probs.unsqueeze(-1).unsqueeze(-1)) # 每个实例的mask乘以对应的概率得分
-            semantic_masks = torch.mul(out_semseg , presence_score.unsqueeze(-1))
-            cls_mask = torch.max(
-                torch.max(instance_masks, dim=1).values,
-                torch.max(semantic_masks, dim=1).values,
-
-            ) # B, H, W
+                ) # B, H, W
+                if cls_mask.shape[0] != batch_size:
+                    cls_mask = cls_mask.max(dim=0, keepdim=True).values
+                
+                if inferred_mask_batch_size is None:
+                    inferred_mask_batch_size = cls_mask.shape[0]
+                if self.streaming_semseg:
+                    class_idx = name_to_class[i]
+                    for batch_idx, per_image_mask in enumerate(cls_mask):
+                        orig_h = batched_inputs[batch_idx]["height"]
+                        orig_w = batched_inputs[batch_idx]["width"]
+                        resized_mask = F.interpolate(
+                            per_image_mask[None, None],
+                            size=(orig_h, orig_w),
+                            mode="bilinear",
+                            align_corners=False,
+                        )[0, 0]
+                        update = resized_mask > streaming_results[batch_idx]["best_score"]
+                        streaming_results[batch_idx]["best_score"] = torch.where(
+                            update,
+                            resized_mask,
+                            streaming_results[batch_idx]["best_score"],
+                        )
+                        streaming_results[batch_idx]["best_class"] = torch.where(
+                            update,
+                            torch.full_like(
+                                streaming_results[batch_idx]["best_class"],
+                                class_idx,
+                            ),
+                            streaming_results[batch_idx]["best_class"],
+                        )
+                    continue
+                names_masks.append(cls_mask)
             
-            names_masks.append(cls_mask)
-        
-        names_masks = torch.stack(names_masks, dim=1)
+            if not self.streaming_semseg:
+                if inferred_mask_batch_size is None:
+                    inferred_mask_batch_size = batch_size
+                names_masks = [
+                    mask if mask is not None else torch.zeros(
+                        (inferred_mask_batch_size, img_h, img_w),
+                        device=self.device,
+                    )
+                    for mask in names_masks
+                ]
+                names_masks = torch.stack(names_masks, dim=1)
 
-        final_seg_logits = []
-        cur_idx = 0
-        for num_t in num_templates: 
-            final_seg_logits.append(names_masks[:, cur_idx: cur_idx + num_t,:,:].max(1).values)
-            cur_idx += num_t
-        final_seg_logits = torch.stack(final_seg_logits, dim=1)
+                final_seg_logits = []
+                cur_idx = 0
+                for num_t in num_templates: 
+                    final_seg_logits.append(names_masks[:, cur_idx: cur_idx + num_t,:,:].max(1).values)
+                    cur_idx += num_t
+                final_seg_logits = torch.stack(final_seg_logits, dim=1)
 
         results = []
         for i in range(len(batched_inputs)):
+            if streaming_results is not None:
+                results.append({"sem_seg_label": streaming_results[i]["best_class"]})
+                continue
             orig_size = (batched_inputs[i]["height"], batched_inputs[i]["width"]) # 没经过 resize 到 1008 的大小
             res = sem_seg_postprocess(
                 final_seg_logits[i], 
@@ -333,7 +419,6 @@ class SAM3Wrapper(nn.Module):
             )
             results.append({"sem_seg": res})
         return results
-
 
     def semantic_inference(self, mask_cls, mask_pred):
         mask_cls = F.softmax(mask_cls, dim=-1)[..., :-1]
@@ -357,4 +442,3 @@ def get_gt_labels_from_sem_seg(sem_seg):
     gt_labels = classes[classes != 255]
     
     return gt_labels.cpu().numpy().tolist()
-

@@ -17,6 +17,10 @@ def add_sam3_config(cfg):
     cfg.MODEL.SAM3.ENABLE_SEGMENTATION = True
     cfg.MODEL.SAM3.ENABLE_INST_INTERACTIVITY = False
     cfg.MODEL.SAM3.COMPILE = False
+
+    cfg.MODEL.SAM3.PREDICT_MODE = "Cycle"
+    cfg.MODEL.SAM3.STREAMING_SEMSEG = True
+    cfg.MODEL.SAM3.CYCLE_INFER_GT_CLASSES_ONLY = False
     
 
     cfg.INPUT.DATASET_MAPPER_NAME = "mask_former_semantic"
